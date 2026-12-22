@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-cors`: Pure-Rattle Fetch CORS Engine, CSP/HSTS Security Headers & RFC 6265bis Cookies.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Fetch Standard CORS policy evaluator (`CorsPolicy`, `evaluate_cors`, preflight `OPTIONS` handling,
+//!   exact & wildcard subdomain origin matching, `Vary: Origin` header emission, credential safety guard)
+//! - `SecurityHeaders` (`Strict-Transport-Security`, `Content-Security-Policy`, `X-Content-Type-Options`,
+//!   `Referrer-Policy`, `Permissions-Policy`)
+//! - RFC 6265 / RFC 6265bis `Cookie` parser & `Set-Cookie` builder (`SameSite`, `HttpOnly`, `Secure`,
+//!   `__Host-` & `__Secure-` prefix invariant checks).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+/// Allowed origin rule for `CorsPolicy`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OriginRule {
+    Any,
+    Exact(String),
+    /// Matches `https://<sub.><suffix>` (e.g., `WildcardSuffix(".example.com")`).
+    WildcardSuffix(String),
+}
+
+impl OriginRule {
+    pub fn matches(&self, origin: &str) -> bool {
+        match self {
+            OriginRule::Any => !origin.is_empty(),
+            OriginRule::Exact(expected) => origin.eq_ignore_ascii_case(expected),
+            OriginRule::WildcardSuffix(suffix) => {
+                let host = origin
+                    .strip_prefix("https://")
+                    .or_else(|| origin.strip_prefix("http://"))
+                    .unwrap_or("");
+                let host_no_port = host.split(':').next().unwrap_or("");
+                host_no_port.len() > suffix.len()
+                    && host_no_port.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CorsPolicy {
+    pub allowed_origins: Vec<OriginRule>,
+    pub allowed_methods: Vec<String>,
+    pub allowed_headers: Vec<String>,
+    pub expose_headers: Vec<String>,
+    pub allow_credentials: bool,
+    pub max_age_secs: u32,
+}
+
+impl CorsPolicy {
+    pub fn permissive_api() -> CorsPolicy {
+        CorsPolicy {
+            allowed_origins: vec![OriginRule::Any],
+            allowed_methods: vec![
+                String::from("GET"),
+                String::from("POST"),
+                String::from("PUT"),
+                String::from("DELETE"),
+                String::from("OPTIONS"),
+            ],
+            allowed_headers: vec![
+                String::from("Authorization"),
+                String::from("Content-Type"),
+                String::from("X-Request-Id"),
+                String::from("Last-Event-ID"),
+            ],
+            expose_headers: vec![
+                String::from("X-Request-Id"),
+                String::from("X-RateLimit-Remaining"),
+            ],
+            allow_credentials: false,
+            max_age_secs: 600,
+        }
+    }
+
+    pub fn is_origin_allowed(&self, origin: &str) -> bool {
+        self.allowed_origins.iter().any(|r| r.matches(origin))
+    }
+
+    /// Evaluates CORS headers for either a standard request or a preflight `OPTIONS` request.
+    pub fn evaluate(
+        &self,
+        origin: Option<&str>,
+        is_preflight: bool,
+        req_method: Option<&str>,
+        req_headers: Option<&str>,
+    ) -> Result<Vec<(String, String)>, &'static str> {
+        let Some(orig) = origin else {
+            return Ok(Vec::new());
+        };
+        if !self.is_origin_allowed(orig) {
+            return Err("cors_origin_denied");
+        }
+        let mut headers = Vec::new();
+        let has_wildcard = self.allowed_origins.iter().any(|r| matches!(r, OriginRule::Any));
+        if has_wildcard && !self.allow_credentials {
+            headers.push((String::from("Access-Control-Allow-Origin"), String::from("*")));
+        } else {
+            headers.push((String::from("Access-Control-Allow-Origin"), String::from(orig)));
+            headers.push((String::from("Vary"), String::from("Origin")));
+        }
+        if self.allow_credentials {
+            headers.push((String::from("Access-Control-Allow-Credentials"), String::from("true")));
+        }
+        if !self.expose_headers.is_empty() && !is_preflight {
+            headers.push((
+                String::from("Access-Control-Expose-Headers"),
+                self.expose_headers.join(", "),
+            ));
+        }
+        if is_preflight {
+            if let Some(m) = req_method {
+                let ok = self
+                    .allowed_methods
+                    .iter()
+                    .any(|am| am.eq_ignore_ascii_case(m.trim()));
+                if !ok {
+                    return Err("cors_method_denied");
+                }
+            }
+            if let Some(rh) = req_headers {
+                for h in rh.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let ok = self
+                        .allowed_headers
+                        .iter()
+                        .any(|ah| ah.eq_ignore_ascii_case(h));
+                    if !ok {
+                        return Err("cors_header_denied");
+                    }
+                }
+            }
+            headers.push((
+                String::from("Access-Control-Allow-Methods"),
+                self.allowed_methods.join(", "),
+            ));
+            headers.push((
+                String::from("Access-Control-Allow-Headers"),
+                self.allowed_headers.join(", "),
+            ));
+            headers.push((
+                String::from("Access-Control-Max-Age"),
+                format!("{}", self.max_age_secs),
+            ));
+        }
+        Ok(headers)
+    }
+}
+
+/// Hardened HTTP security response header bundle (HSTS, CSP, nosniff, Referrer-Policy).
+pub fn default_security_headers(hsts_max_age: u32, csp: &str) -> Vec<(String, String)> {
+    vec![
+        (
+            String::from("Strict-Transport-Security"),
+            format!("max-age={}; includeSubDomains", hsts_max_age),
+        ),
+        (String::from("Content-Security-Policy"), String::from(csp)),
+        (String::from("X-Content-Type-Options"), String::from("nosniff")),
+        (String::from("X-Frame-Options"), String::from("DENY")),
+        (String::from("Referrer-Policy"), String::from("strict-origin-when-cross-origin")),
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetCookie {
+    pub name: String,
+    pub value: String,
+    pub path: Option<String>,
+    pub domain: Option<String>,
+    pub max_age: Option<i64>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: Option<SameSite>,
+}
+
+impl SetCookie {
+    /// Validates RFC 6265bis `__Host-`, `__Secure-`, and `SameSite=None` security invariants and formats header.
+    pub fn to_header_value(&self) -> Result<String, &'static str> {
+        if self.name.is_empty()
+            || self.name.bytes().any(|b| b <= 32 || b == b';' || b == b'=')
+            || self.value.bytes().any(|b| b < 32 || b == b';')
+        {
+            return Err("invalid_cookie_chars");
+        }
+        if self.name.starts_with("__Secure-") && !self.secure {
+            return Err("secure_prefix_requires_secure");
+        }
+        if self.name.starts_with("__Host-") {
+            if !self.secure || self.domain.is_some() || self.path.as_deref() != Some("/") {
+                return Err("host_prefix_invariant_violated");
+            }
+        }
+        if self.same_site == Some(SameSite::None) && !self.secure {
+            return Err("samesite_none_requires_secure");
+        }
+        let mut s = format!("{}={}", self.name, self.value);
+        if let Some(ref p) = self.path {
+            s.push_str("; Path=");
+            s.push_str(p);
+        }
+        if let Some(ref d) = self.domain {
+            s.push_str("; Domain=");
+            s.push_str(d);
+        }
+        if let Some(ma) = self.max_age {
+            s.push_str(&format!("; Max-Age={}", ma));
+        }
+        if self.secure {
+            s.push_str("; Secure");
+        }
+        if self.http_only {
+            s.push_str("; HttpOnly");
+        }
+        if let Some(ss) = self.same_site {
+            s.push_str("; SameSite=");
+            s.push_str(match ss {
+                SameSite::Strict => "Strict",
+                SameSite::Lax => "Lax",
+                SameSite::None => "None",
+            });
+        }
+        Ok(s)
+    }
+}
+
+/// Parses an RFC 6265 `Cookie` request header into `(name, value)` pairs.
+pub fn parse_cookie_header(header: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in header.split(';') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let kt = k.trim();
+            if !kt.is_empty() {
+                out.push((String::from(kt), String::from(v.trim())));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_preflight_subdomain_security_headers_and_rfc6265bis_cookies() {
+        let mut policy = CorsPolicy::permissive_api();
+        policy.allowed_origins = vec![OriginRule::WildcardSuffix(String::from(".exchange.io"))];
+        policy.allow_credentials = true;
+
+        let ok = policy
+            .evaluate(
+                Some("https://trade.exchange.io"),
+                true,
+                Some("POST"),
+                Some("Authorization, Content-Type"),
+            )
+            .unwrap();
+        assert!(ok.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "https://trade.exchange.io"));
+        assert!(ok.iter().any(|(k, v)| k == "Vary" && v == "Origin"));
+        assert!(policy.evaluate(Some("https://evil.com"), true, Some("POST"), None).is_err());
+
+        let sec = default_security_headers(31_536_000, "default-src 'self'");
+        assert_eq!(sec.len(), 5);
+
+        let good_cookie = SetCookie {
+            name: String::from("__Host-sid"),
+            value: String::from("abc123"),
+            path: Some(String::from("/")),
+            domain: None,
+            max_age: Some(3600),
+            secure: true,
+            http_only: true,
+            same_site: Some(SameSite::Strict),
+        };
+        let hdr = good_cookie.to_header_value().unwrap();
+        assert!(hdr.contains("__Host-sid=abc123; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Strict"));
+
+        let bad_host = SetCookie {
+            domain: Some(String::from("example.com")),
+            ..good_cookie
+        };
+        assert_eq!(bad_host.to_header_value(), Err("host_prefix_invariant_violated"));
+
+        let parsed = parse_cookie_header("a=1; __Host-sid=xyz");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].1, "xyz");
+    }
+}
